@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openConfig, type ChronoConfig } from "./config.ts";
-import { buildModels, queryModelCaps, parseExtraBody, resolveModelRef } from "./resolve.ts";
+import { buildModels, makeLiveStreamFn, queryModelCaps, parseExtraBody, resolveModelRef } from "./resolve.ts";
+import type { LlmModel } from "./config-types.ts";
 
 // ── model caps: name-wide fallback ────────────────────────────────
 
@@ -180,3 +181,55 @@ function configDbInsert(
     ]);
   }
 }
+
+// ── live stream function: registry is read per request ────────────
+
+test("stream fn follows a config reload and applies per-bot overrides", () => {
+  const seen: { registry: string; options: Record<string, unknown> }[] = [];
+  const fake = (registry: string) =>
+    ({
+      streamSimple: (_model: unknown, _ctx: unknown, options: Record<string, unknown>) => {
+        seen.push({ registry, options });
+        return { result: async () => ({}) } as never;
+      },
+    }) as never;
+
+  let current = fake("startup");
+  let overrides: LlmModel | null = null;
+  const streamFn = makeLiveStreamFn(() => current, () => overrides, 2);
+  const model = { id: "m", provider: "ollama" } as never;
+
+  void streamFn(model, {} as never, undefined);
+  expect(seen[0]!.registry).toBe("startup");
+
+  // Provider added after startup: the same stream fn must use the new registry.
+  current = fake("reloaded");
+  overrides = {
+    provider_id: "ollama",
+    model_id: "m",
+    temperature: 0.5,
+    max_tokens: 64,
+    top_p: null,
+    thinking_level: null,
+    extra_body_json: '{"reasoning":{"effort":"low"}}',
+  } as LlmModel;
+  const options: Record<string, unknown> = {};
+  void streamFn(model, {} as never, options);
+
+  expect(seen[1]!.registry).toBe("reloaded");
+  expect(seen[1]!.options.temperature).toBe(0.5);
+  expect(seen[1]!.options.maxTokens).toBe(64);
+  expect(seen[1]!.options.maxRetries).toBe(2);
+  expect(typeof seen[1]!.options.onPayload).toBe("function");
+  expect((seen[1]!.options.onPayload as (p: unknown) => unknown)({ a: 1 })).toEqual({
+    a: 1,
+    reasoning: { effort: "low" },
+  });
+});
+
+test("stream fn refuses to run without providers", () => {
+  const streamFn = makeLiveStreamFn(() => null, () => null, 2);
+  expect(() => streamFn({ id: "m", provider: "x" } as never, {} as never, undefined)).toThrow(
+    "no LLM providers configured",
+  );
+});

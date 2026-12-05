@@ -6,7 +6,7 @@ import {
 import type { Model, Api, MutableModels, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { ChronoEvent, ToolIpcMessage } from "./ipc/types.ts";
-import { conversationMessages, findProtocolMarker, findProtocolMarkerInMessages, withSystemPrompt } from "./transcript.ts";
+import { conversationMessages, findProtocolMarker, findProtocolMarkerInMessages, trimFailedTurnTail, withSystemPrompt } from "./transcript.ts";
 import { ATTACHMENT_ONLY_PROMPT, buildAttachmentNote, inlineImages } from "./attachments.ts";
 import {
   sendBodyTextToCurrentChat,
@@ -26,8 +26,7 @@ import {
   resolveModelRef,
   queryModelCaps,
   resolveThinkingLevel,
-  buildStreamOverrides,
-  parseExtraBody,
+  makeLiveStreamFn,
   type ResolvedBot,
   type ModelCaps,
 } from "./resolve.ts";
@@ -520,32 +519,20 @@ async function main() {
 
   // ── Sentinel placeholders — never used when unconfigured ──────
   const PLACEHOLDER_MODEL = { id: "__unconfigured__", name: "Unconfigured", api: "faux" as Api, provider: "__unconfigured__", baseUrl: "", reasoning: false, input: [] as string[], maxTokens: 4096, temperature: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 4096 } as Model<Api>;
-  const PLACEHOLDER_STREAM: StreamFn = () => { throw new Error("Agent not configured"); };
 
-  let streamFn: StreamFn = PLACEHOLDER_STREAM;
-  /** Mutable cell for current DB model overrides — read by wrapped streamFn. */
+  /** Mutable cell for current DB model overrides — read per request. */
   const currentOverrides: { v: LlmModel | null } = { v: null };
-  function makeStreamFn(models: MutableModels): StreamFn {
-    const base = models.streamSimple.bind(models);
-    return (model, ctx, options) => {
-      const ov = buildStreamOverrides(currentOverrides.v);
-      const extraBody = parseExtraBody(currentOverrides.v);
-      const onPayload = extraBody
-        ? (payload: unknown) =>
-            payload && typeof payload === "object" && !Array.isArray(payload)
-              ? { ...(payload as Record<string, unknown>), ...extraBody }
-              : undefined
-        : undefined;
-      // Retry transient network / provider failures (5xx, 429, timeouts)
-      // inside pi's provider client. maxRetries=2 → up to 3 total attempts.
-      return base(model, ctx, {
-        ...options,
-        ...ov,
-        maxRetries: STREAM_MAX_RETRIES,
-        ...(onPayload ? { onPayload } : {}),
-      });
-    };
-  }
+  /**
+   * One stream function for the whole process. The `Models` registry and the
+   * per-bot overrides are read per request, because `Agent` captures
+   * `streamFn` by value at construction and a config reload must not require
+   * rebuilding the agent (see `makeLiveStreamFn`).
+   */
+  const agentStreamFn: StreamFn = makeLiveStreamFn(
+    () => models,
+    () => currentOverrides.v,
+    STREAM_MAX_RETRIES,
+  );
   let defaultModel: Model<Api> = PLACEHOLDER_MODEL;
   let defaultSystemPrompt = DEFAULT_SYSTEM_PROMPT;
   let defaultToolsAllowlist: string[] = [];
@@ -625,7 +612,6 @@ async function main() {
         defaultSystemPrompt = bot.systemPrompt || DEFAULT_SYSTEM_PROMPT;
         defaultModel = bot.resolvedModel.model;
         defaultToolsAllowlist = bot.toolsAllowlist;
-        streamFn = makeStreamFn(models);
         currentOverrides.v = bot.resolvedModel.overrides;
 
         logEvent({
@@ -646,7 +632,7 @@ async function main() {
       tools: [],
       thinkingLevel: "minimal",
     },
-    streamFn,
+    streamFn: agentStreamFn,
     toolExecution: "sequential",
     sessionId: "chrono-host",
   });
@@ -874,7 +860,6 @@ async function main() {
             const newModels = buildModels(config);
             if (newModels) {
               models = newModels;
-              streamFn = makeStreamFn(models);
               profiles.reload(config, models, fallbackBot);
               const bots = config.listBots();
               if (bots.length > 0) {
@@ -1239,6 +1224,23 @@ async function main() {
       );
 
       bucket.messages = conversationMessages(agent.state.messages);
+      const failed = trimFailedTurnTail(bucket.messages, historyBefore);
+      if (failed) {
+        bucket.messages = failed.messages;
+        persistBucket(bucket);
+        logEvent({
+          type: "host_error",
+          message: `model request failed event=${event.event_id} route=${route}: ${failed.error}`,
+        });
+        await sendBodyTextToCurrentChat(
+          event.session_key,
+          `模型请求失败：${failed.error}`,
+          pendingCalls,
+          agent.signal,
+        );
+        writeControl({ type: "done" });
+        continue;
+      }
       const protocolMarker = findProtocolMarkerInMessages(
         bucket.messages.slice(historyBefore),
       );

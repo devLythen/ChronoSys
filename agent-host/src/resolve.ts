@@ -19,7 +19,8 @@ import {
   type Model,
   type MutableModels,
 } from "@earendil-works/pi-ai";
-import { type ChronoConfig } from "./config.ts";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { ChronoConfig } from "./config.ts";
 import type { LlmModel, LlmProvider } from "./config-types.ts";
 import { ChronoCredentialStore } from "./credential-store.ts";
 export interface ResolvedModel {
@@ -408,6 +409,45 @@ export function buildStreamOverrides(
   if (overrides.max_tokens != null) result.maxTokens = overrides.max_tokens;
   if (overrides.top_p != null) result.topP = overrides.top_p;
   return result;
+}
+
+/**
+ * Stream function that resolves its `Models` lazily, on every request.
+ *
+ * `Agent` stores `streamFn` by value at construction, so handing it a
+ * function bound to one `Models` instance freezes the provider registry at
+ * startup: providers added through the WebUI afterwards are invisible and
+ * requests fail with "Unknown provider: <id>" before any token is spent.
+ *
+ * This factory reads both the registry and the per-bot overrides through
+ * accessors, so a config reload takes effect on the next request with no
+ * Agent mutation.
+ */
+export function makeLiveStreamFn(
+  getModels: () => MutableModels | null,
+  getOverrides: () => LlmModel | null,
+  maxRetries: number,
+): StreamFn {
+  return (model, ctx, options) => {
+    const models = getModels();
+    if (!models) {
+      throw new Error("no LLM providers configured");
+    }
+    const overrides = getOverrides();
+    const extraBody = parseExtraBody(overrides);
+    const onPayload = extraBody
+      ? (payload: unknown) =>
+          payload && typeof payload === "object" && !Array.isArray(payload)
+            ? { ...(payload as Record<string, unknown>), ...extraBody }
+            : undefined
+      : undefined;
+    return models.streamSimple(model, ctx, {
+      ...options,
+      ...buildStreamOverrides(overrides),
+      maxRetries,
+      ...(onPayload ? { onPayload } : {}),
+    });
+  };
 }
 
 /** Parse the DB `extra_body_json` field into a plain object, or undefined

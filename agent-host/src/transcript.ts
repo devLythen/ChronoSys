@@ -81,3 +81,33 @@ export function withSystemPrompt(
   const history = conversationMessages(messages);
   return system ? [system, ...history] : history;
 }
+
+/**
+ * Drop a turn that never produced output.
+ *
+ * A request-level failure (unknown provider, auth, network) resolves the
+ * prompt with a trailing assistant message whose content is empty and whose
+ * `stopReason` is "error"/"aborted". Persisting it poisons the transcript
+ * with an empty assistant turn that later requests replay, so the turn is
+ * rolled back to `historyBefore` and the error is surfaced instead.
+ *
+ * Returns null when the turn succeeded.
+ */
+export function trimFailedTurnTail(
+  messages: readonly AgentMessage[],
+  historyBefore: number,
+): { messages: AgentMessage[]; error: string } | null {
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== "assistant") return null;
+  if (last.stopReason !== "error" && last.stopReason !== "aborted") return null;
+  const hasContent =
+    Array.isArray(last.content) ? last.content.length > 0 : Boolean(last.content);
+  if (hasContent) return null;
+  const error =
+    typeof last.errorMessage === "string" && last.errorMessage.trim()
+      ? last.errorMessage.trim()
+      : last.stopReason === "aborted"
+        ? "request aborted"
+        : "model request failed";
+  return { messages: messages.slice(0, historyBefore), error };
+}

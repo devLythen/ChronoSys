@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { conversationMessages, findProtocolMarker, withSystemPrompt } from "./transcript.ts";
+import { conversationMessages, findProtocolMarker, trimFailedTurnTail, withSystemPrompt } from "./transcript.ts";
 
 test("withSystemPrompt replaces the leading prompt and keeps history", () => {
   const messages: AgentMessage[] = [
@@ -61,4 +61,34 @@ test("detects provider control markers in text", () => {
   expect(findProtocolMarker("hello <|DSML|tool_calls>")).toBe("<|DSML|");
   expect(findProtocolMarker("reasoning </think>")).toBe("</think>");
   expect(findProtocolMarker("normal text")).toBeNull();
+});
+
+test("failed turn tail is dropped and reported", () => {
+  const before = 2;
+  const messages: AgentMessage[] = [
+    { role: "user", content: "hi", timestamp: 0 },
+    { role: "assistant", content: "hello", timestamp: 1 },
+    {
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "Unknown provider: ollama",
+      timestamp: 2,
+    } as AgentMessage,
+  ];
+  const trimmed = trimFailedTurnTail(messages, before);
+  expect(trimmed).not.toBeNull();
+  expect(trimmed!.messages).toHaveLength(before);
+  expect(trimmed!.error).toBe("Unknown provider: ollama");
+
+  expect(trimFailedTurnTail(messages.slice(0, 2), before)).toBeNull();
+  expect(
+    trimFailedTurnTail(
+      [
+        ...messages.slice(0, 2),
+        { role: "assistant", content: "ok", stopReason: "stop", timestamp: 3 } as AgentMessage,
+      ],
+      before,
+    ),
+  ).toBeNull();
 });
