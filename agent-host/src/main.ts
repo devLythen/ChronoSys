@@ -1273,10 +1273,51 @@ async function main() {
         event,
         bot.resolvedModel.model.input.includes("image"),
       );
-      await agent.prompt(
-        effectiveInboundText,
-        images,
-      );
+
+      // Dispatch afterResponse hooks live as each assistant message completes (including
+      // intermediate messages emitted alongside tool calls) so Route B <|msg|> bubbles
+      // before/between tool calls are delivered in real time instead of being dropped.
+      const dispatchedAssistantMsgs = new Set<unknown>();
+      const unsubscribeHook = agent.subscribe(async (ev) => {
+        if (ev.type !== "message_end") return;
+        const msg = ev.message;
+        if (!msg || typeof msg !== "object" || msg.role !== "assistant") return;
+        const stopReason = (msg as { stopReason?: unknown }).stopReason;
+        if (stopReason === "error" || stopReason === "aborted") return;
+        dispatchedAssistantMsgs.add(msg);
+
+        const msgBody = extractAssistantText(msg);
+        if (!msgBody.trim()) return;
+        const msgThinking = extractAssistantThinking(msg);
+        const msgUsedTool =
+          Array.isArray(msg.content) &&
+          msg.content.some(
+            (c) => c && typeof c === "object" && "type" in c && c.type === "toolCall",
+          );
+        await registry.runAfterResponseHooks(
+          {
+            botId: bot.id,
+            modelRef: bot.modelRef,
+            personaId: bot.personaId ?? undefined,
+            assistantText: msgBody,
+            thinkingText: msgThinking,
+            usedTool: msgUsedTool,
+            event: hookInboundEvent,
+          },
+          event.session_key,
+          pendingCalls,
+          agent.signal,
+        );
+      });
+
+      try {
+        await agent.prompt(
+          effectiveInboundText,
+          images,
+        );
+      } finally {
+        unsubscribeHook();
+      }
 
       bucket.messages = conversationMessages(agent.state.messages);
       const failed = trimFailedTurnTail(bucket.messages, historyBefore);
@@ -1321,34 +1362,33 @@ async function main() {
           logEvent({ type: "host_info", message: `post-turn compact bot=${bot.id} tokens=${postEst.tokens}/${ctxWindow}` });
         }
       }
-      const usedTool = bucket.messages.slice(historyBefore).some((m) => {
-        if (m.role === "toolResult") return true;
-        if (m.role !== "assistant" || !Array.isArray(m.content)) return false;
-        return m.content.some(
-          (c) => c && typeof c === "object" && "type" in c && c.type === "toolCall",
+
+      // Safety net: dispatch any new assistant message that did not trigger message_end above
+      for (const msg of bucket.messages.slice(historyBefore)) {
+        if (msg.role !== "assistant" || dispatchedAssistantMsgs.has(msg)) continue;
+        const msgBody = extractAssistantText(msg);
+        if (!msgBody.trim()) continue;
+        const msgThinking = extractAssistantThinking(msg);
+        const msgUsedTool =
+          Array.isArray(msg.content) &&
+          msg.content.some(
+            (c) => c && typeof c === "object" && "type" in c && c.type === "toolCall",
+          );
+        await registry.runAfterResponseHooks(
+          {
+            botId: bot.id,
+            modelRef: bot.modelRef,
+            personaId: bot.personaId ?? undefined,
+            assistantText: msgBody,
+            thinkingText: msgThinking,
+            usedTool: msgUsedTool,
+            event: hookInboundEvent,
+          },
+          event.session_key,
+          pendingCalls,
+          agent.signal,
         );
-      });
-
-      const lastAssistant = [...bucket.messages]
-        .reverse()
-        .find((m) => m.role === "assistant");
-      const body = extractAssistantText(lastAssistant);
-      const thinkingText = extractAssistantThinking(lastAssistant);
-
-      await registry.runAfterResponseHooks(
-        {
-          botId: bot.id,
-          modelRef: bot.modelRef,
-          personaId: bot.personaId ?? undefined,
-          assistantText: body,
-          thinkingText,
-          usedTool,
-          event: hookInboundEvent,
-        },
-        event.session_key,
-        pendingCalls,
-        agent.signal,
-      );
+      }
 
       // Core never falls back to sending plain assistant text: outbound delivery
       // must happen explicitly via tools (e.g. message_send) or an afterResponse hook.
