@@ -11,7 +11,8 @@ use serde_json::Value;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
-    BotCommand, InputFile, MessageId, Recipient, ReplyParameters, UpdateKind,
+    BotCommand, ChatAction, DiceEmoji, InputFile, MessageId, ParseMode, ReactionType, Recipient,
+    ReplyParameters, UpdateKind,
 };
 use teloxide::{ApiError, RequestError};
 
@@ -188,8 +189,12 @@ impl PlatformAdapter for TelegramAdapter {
             "message_send" => {
                 let chat_id = extract_chat_id(args)?;
                 let text = args["text"].as_str().unwrap_or("");
+                let mut req = self.bot.send_message(Recipient::Id(ChatId(chat_id)), text);
+                if args["parse_mode"].as_str() == Some("HTML") {
+                    req = req.parse_mode(ParseMode::Html);
+                }
 
-                match self.bot.send_message(Recipient::Id(ChatId(chat_id)), text).await {
+                match req.await {
                     Ok(msg) => Ok(PlatformResult {
                         ok: true,
                         result: Some(serde_json::json!({"message_id": msg.id.0.to_string()})),
@@ -214,6 +219,9 @@ impl PlatformAdapter for TelegramAdapter {
                     .or_else(|| args["reply_to_message_id"].as_i64().map(|v| v as i32));
 
                 let mut msg = self.bot.send_message(Recipient::Id(ChatId(chat_id)), text);
+                if args["parse_mode"].as_str() == Some("HTML") {
+                    msg = msg.parse_mode(ParseMode::Html);
+                }
                 if let Some(rid) = reply_to {
                     msg.reply_parameters = Some(ReplyParameters::new(MessageId(rid)));
                 }
@@ -229,6 +237,188 @@ impl PlatformAdapter for TelegramAdapter {
                         result: None,
                         error: Some(chrono_ipc::ToolError {
                             code: "send_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_react" => {
+                let chat_id = extract_chat_id(args)?;
+                let message_id = extract_message_id(args)?;
+                let emoji = args["emoji"].as_str().unwrap_or("").trim();
+                if emoji.is_empty() {
+                    return Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "invalid_args".to_string(),
+                            message: "message_react requires { message_id, emoji }".to_string(),
+                        }),
+                    });
+                }
+                let mut req = self
+                    .bot
+                    .set_message_reaction(Recipient::Id(ChatId(chat_id)), MessageId(message_id));
+                req.reaction = Some(vec![ReactionType::Emoji {
+                    emoji: emoji.to_string(),
+                }]);
+                match req.await {
+                    Ok(_) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"ok": true})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "react_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_edit" => {
+                let chat_id = extract_chat_id(args)?;
+                let message_id = extract_message_id(args)?;
+                let text = args["text"].as_str().unwrap_or("");
+                let mut req = self.bot.edit_message_text(
+                    Recipient::Id(ChatId(chat_id)),
+                    MessageId(message_id),
+                    text,
+                );
+                if args["parse_mode"].as_str() == Some("HTML") {
+                    req = req.parse_mode(ParseMode::Html);
+                }
+                match req.await {
+                    Ok(msg) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"message_id": msg.id.0.to_string()})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "edit_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_recall" => {
+                let chat_id = extract_chat_id(args)?;
+                let message_id = extract_message_id(args)?;
+                match self
+                    .bot
+                    .delete_message(Recipient::Id(ChatId(chat_id)), MessageId(message_id))
+                    .await
+                {
+                    Ok(_) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"deleted": true})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "recall_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_dice" => {
+                let chat_id = extract_chat_id(args)?;
+                let emoji = match args["emoji"].as_str().unwrap_or("🎲").trim() {
+                    "🎯" => DiceEmoji::Darts,
+                    "🏀" => DiceEmoji::Basketball,
+                    "⚽" => DiceEmoji::Football,
+                    "🎳" => DiceEmoji::Bowling,
+                    "🎰" => DiceEmoji::SlotMachine,
+                    _ => DiceEmoji::Dice,
+                };
+                let mut req = self.bot.send_dice(Recipient::Id(ChatId(chat_id)));
+                req.emoji = Some(emoji);
+                match req.await {
+                    Ok(msg) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"message_id": msg.id.0.to_string()})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "dice_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_sticker" => {
+                let chat_id = extract_chat_id(args)?;
+                let file_id = args["sticker"].as_str().unwrap_or("").trim();
+                if file_id.is_empty() {
+                    return Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "invalid_args".to_string(),
+                            message: "message_sticker requires { sticker: file_id }".to_string(),
+                        }),
+                    });
+                }
+                let mut req = self.bot.send_sticker(
+                    Recipient::Id(ChatId(chat_id)),
+                    InputFile::file_id(file_id.to_string()),
+                );
+                if let Some(rid) = args["reply_to_message_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .or_else(|| args["reply_to_message_id"].as_i64().map(|v| v as i32))
+                {
+                    req.reply_parameters = Some(ReplyParameters::new(MessageId(rid)));
+                }
+                match req.await {
+                    Ok(msg) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"message_id": msg.id.0.to_string()})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "sticker_failed".to_string(),
+                            message: e.to_string(),
+                        }),
+                    }),
+                }
+            }
+            "message_chat_action" => {
+                let chat_id = extract_chat_id(args)?;
+                let action = match args["action"].as_str().unwrap_or("typing") {
+                    "record_voice" => ChatAction::RecordVoice,
+                    "upload_photo" => ChatAction::UploadPhoto,
+                    _ => ChatAction::Typing,
+                };
+                match self
+                    .bot
+                    .send_chat_action(Recipient::Id(ChatId(chat_id)), action)
+                    .await
+                {
+                    Ok(_) => Ok(PlatformResult {
+                        ok: true,
+                        result: Some(serde_json::json!({"ok": true})),
+                        error: None,
+                    }),
+                    Err(e) => Ok(PlatformResult {
+                        ok: false,
+                        result: None,
+                        error: Some(chrono_ipc::ToolError {
+                            code: "chat_action_failed".to_string(),
                             message: e.to_string(),
                         }),
                     }),
@@ -459,6 +649,14 @@ fn extract_chat_id(args: &Value) -> Result<i64, AdapterError> {
         .and_then(|s| s.parse::<i64>().ok())
         .or_else(|| args["chat_id"].as_i64())
         .ok_or_else(|| AdapterError::Other("missing or invalid chat_id".into()))
+}
+
+fn extract_message_id(args: &Value) -> Result<i32, AdapterError> {
+    args["message_id"]
+        .as_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .or_else(|| args["message_id"].as_i64().map(|v| v as i32))
+        .ok_or_else(|| AdapterError::Other("missing or invalid message_id".into()))
 }
 
 fn chrono_now() -> String {

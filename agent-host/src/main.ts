@@ -514,6 +514,19 @@ function extractAssistantText(message: AgentMessage | undefined): string {
   return parts.join("\n").trim();
 }
 
+function extractAssistantThinking(message: AgentMessage | undefined): string | undefined {
+  if (!message || message.role !== "assistant") return undefined;
+  if (!Array.isArray(message.content)) return undefined;
+  const parts: string[] = [];
+  for (const c of message.content) {
+    if (c && typeof c === "object" && "type" in c && c.type === "thinking" && "thinking" in c) {
+      const t = c.thinking;
+      if (typeof t === "string" && t.trim()) parts.push(t);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n").trim() : undefined;
+}
+
 async function main() {
   const pendingCalls = new Map<string, PendingCall>();
 
@@ -1171,8 +1184,51 @@ async function main() {
       bot.resolvedModel.model.input.includes("image"),
       sandboxBrowserEnabled,
     );
-    agent.state.tools = turnTools;
-    agent.state.messages = withSystemPrompt(bucket.messages, turnPrompt, turnTools);
+    const groupContext = event.chat.kind !== "dm" && ctxPolicy.mentionRequired;
+    const rawInboundText = buildInboundText(event, ctxPolicy, groupContext);
+    const hookInboundEvent = {
+      eventId: event.event_id,
+      platform: event.platform,
+      chat: { id: event.chat.id, kind: event.chat.kind, title: event.chat.title },
+      sender: { id: event.sender.id, name: event.sender.name },
+      message: {
+        id: event.message.id,
+        text: event.message.text,
+        replyTo: event.message.reply_to,
+        attachments: (event.message.attachments ?? []).map((a) => ({
+          id: a.id,
+          mime: a.mime,
+          name: a.name,
+          localPath: a.local_path,
+        })),
+      },
+      addressed: event.addressed ?? true,
+      receivedAt: event.received_at,
+    };
+
+    const beforeHook = await registry.runBeforePromptHooks(
+      {
+        botId: bot.id,
+        modelRef: bot.modelRef,
+        personaId: bot.personaId ?? undefined,
+        systemPrompt: turnPrompt,
+        inboundText: rawInboundText,
+        event: hookInboundEvent,
+      },
+      event.session_key,
+      pendingCalls,
+      agent.signal,
+    );
+    const effectivePrompt = beforeHook.systemPrompt ?? turnPrompt;
+    const effectiveInboundText = beforeHook.inboundText ?? rawInboundText;
+    const suppressedToolNames = new Set(beforeHook.suppressToolNames ?? []);
+    const effectiveTools =
+      suppressedToolNames.size > 0
+        ? turnTools.filter((t) => !suppressedToolNames.has(t.name))
+        : turnTools;
+
+    agent.state.tools = effectiveTools;
+    agent.state.messages = withSystemPrompt(bucket.messages, effectivePrompt, effectiveTools);
 
     logEvent({
       type: "host_info",
@@ -1213,13 +1269,12 @@ async function main() {
 
     try {
       const historyBefore = bucket.messages.length;
-      const groupContext = event.chat.kind !== "dm" && ctxPolicy.mentionRequired;
       const images = inlineImages(
         event,
         bot.resolvedModel.model.input.includes("image"),
       );
       await agent.prompt(
-        buildInboundText(event, ctxPolicy, groupContext),
+        effectiveInboundText,
         images,
       );
 
@@ -1266,8 +1321,6 @@ async function main() {
           logEvent({ type: "host_info", message: `post-turn compact bot=${bot.id} tokens=${postEst.tokens}/${ctxWindow}` });
         }
       }
-      // Fallback: if agent responds with text instead of message_send tool,
-      // deliver the text to the current chat anyway.
       const usedTool = bucket.messages.slice(historyBefore).some((m) => {
         if (m.role === "toolResult") return true;
         if (m.role !== "assistant" || !Array.isArray(m.content)) return false;
@@ -1276,24 +1329,29 @@ async function main() {
         );
       });
 
-      if (!usedTool) {
-        const lastAssistant = [...bucket.messages]
-          .reverse()
-          .find((m) => m.role === "assistant");
-        const body = extractAssistantText(lastAssistant);
-        if (body) {
-          logEvent({
-            type: "host_info",
-            message: `  text reply (no tool): "${body.slice(0, 80)}${body.length > 80 ? "…" : ""}"`,
-          });
-          await sendBodyTextToCurrentChat(
-            event.session_key,
-            body,
-            pendingCalls,
-            agent.signal,
-          );
-        }
-      }
+      const lastAssistant = [...bucket.messages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+      const body = extractAssistantText(lastAssistant);
+      const thinkingText = extractAssistantThinking(lastAssistant);
+
+      await registry.runAfterResponseHooks(
+        {
+          botId: bot.id,
+          modelRef: bot.modelRef,
+          personaId: bot.personaId ?? undefined,
+          assistantText: body,
+          thinkingText,
+          usedTool,
+          event: hookInboundEvent,
+        },
+        event.session_key,
+        pendingCalls,
+        agent.signal,
+      );
+
+      // Core never falls back to sending plain assistant text: outbound delivery
+      // must happen explicitly via tools (e.g. message_send) or an afterResponse hook.
 
       writeControl({ type: "done" });
     } catch (err) {

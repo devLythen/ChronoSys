@@ -32,9 +32,12 @@ export async function loadNativeManifest(pluginRoot: string): Promise<NativePlug
   const entry = parsed.entry;
   if (!entry || typeof entry !== "object") throw new Error("entry must be a table");
   const entryTable = entry as Record<string, unknown>;
-  const entryTools = asStringArray(entryTable.tools, "entry.tools");
+  const entryTools = entryTable.tools === undefined ? [] : asStringArray(entryTable.tools, "entry.tools");
   const entryCommands = entryTable.commands === undefined ? [] : asStringArray(entryTable.commands, "entry.commands");
-  if (entryTools.length === 0 && entryCommands.length === 0) throw new Error("entry.tools or entry.commands must not be empty");
+  const entryHooks = entryTable.hooks === undefined ? [] : asStringArray(entryTable.hooks, "entry.hooks");
+  if (entryTools.length === 0 && entryCommands.length === 0 && entryHooks.length === 0) {
+    throw new Error("entry.tools, entry.commands, or entry.hooks must not be empty");
+  }
   const entryPaths = async (entries: string[]) => {
     const paths: string[] = [];
     for (const entryPath of entries) {
@@ -67,7 +70,28 @@ export async function loadNativeManifest(pluginRoot: string): Promise<NativePlug
     label: asString(entry.label, `commands[${index}].label`),
     description: asString(entry.description, `commands[${index}].description`),
   }));
-  return { id, name, version, chronoApi, description, entryTools: await entryPaths(entryTools), entryCommands: await entryPaths(entryCommands), toolMeta, commandMeta, configSchema, rootPath, manifestPath };
+  const hookEntries = Array.isArray(parsed.hooks) ? parsed.hooks as Record<string, unknown>[] : [];
+  const hookMeta = hookEntries.map((entry, index) => ({
+    name: asString(entry.name, `hooks[${index}].name`),
+    label: asString(entry.label, `hooks[${index}].label`),
+    description: asString(entry.description, `hooks[${index}].description`),
+  }));
+  return {
+    id,
+    name,
+    version,
+    chronoApi,
+    description,
+    entryTools: await entryPaths(entryTools),
+    entryCommands: await entryPaths(entryCommands),
+    entryHooks: await entryPaths(entryHooks),
+    toolMeta,
+    commandMeta,
+    hookMeta,
+    configSchema,
+    rootPath,
+    manifestPath,
+  };
 }
 
 export function pluginInstallRoot(chronoHome: string): string {

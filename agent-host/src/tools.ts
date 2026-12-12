@@ -710,6 +710,40 @@ export function createSandboxBrowserTool(
 }
 
 /**
+ * Invoke any platform adapter tool over IPC and return its structured result payload.
+ * Used by native plugin hooks/tools (e.g. message_reply, message_react, message_edit,
+ * message_recall, message_dice, message_sticker, message_chat_action).
+ */
+export async function invokePlatformTool(
+  sessionKey: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  pendingCalls: Map<string, PendingCall>,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | undefined> {
+  const toolCallId = `plat_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const request: ToolIpcMessage = {
+    type: "tool.request",
+    session_id: sessionKey,
+    tool_call_id: toolCallId,
+    name: toolName,
+    args,
+    timeout_ms: 15000,
+  };
+  const response = await waitToolResponse(toolCallId, request, pendingCalls, signal);
+  if (response.type !== "tool.response" || !response.ok) {
+    throw new Error(
+      response.type === "tool.response"
+        ? (response.error?.message ?? `${toolName} failed`)
+        : "unexpected IPC response",
+    );
+  }
+  return response.result && typeof response.result === "object"
+    ? (response.result as Record<string, unknown>)
+    : undefined;
+}
+
+/**
  * Fallback: send plain assistant body text to the **current** chat only.
  * Cross-chat delivery must use message_send with chat_id.
  */

@@ -2,12 +2,24 @@ import { randomUUID } from "node:crypto";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentTool, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
-import { createMessageSendTool, createSandboxBrowserTool, createSandboxEditFileTool, createSandboxExecTool, createSandboxReadFileTool, createSandboxSendFileTool, createSandboxViewImageTool, createSandboxWriteFileTool, createTimeTool, type PendingCall } from "../tools.ts";
-import type { ChronoSandbox } from "./types.ts";
+import { createMessageSendTool, createSandboxBrowserTool, createSandboxEditFileTool, createSandboxExecTool, createSandboxReadFileTool, createSandboxSendFileTool, createSandboxViewImageTool, createSandboxWriteFileTool, createTimeTool, invokePlatformTool, type PendingCall } from "../tools.ts";
+import type {
+  ChronoHookAfterResponseInput,
+  ChronoHookAfterResponseResult,
+  ChronoHookBeforePromptInput,
+  ChronoHookBeforePromptResult,
+  ChronoNativeCommandDefinition,
+  ChronoNativeHookDefinition,
+  ChronoNativeToolDefinition,
+  ChronoPlatform,
+  ChronoSandbox,
+  NativePluginManifest,
+  NativePluginRecord,
+  NativePluginView,
+} from "./types.ts";
 import { readPluginPolicy, writePluginPolicy } from "./policy.ts";
 import { loadNativeManifest, pluginInstallRoot, TOOL_RE } from "./manifest.ts";
 import { createPluginApi } from "./sdk.ts";
-import type { ChronoNativeCommandDefinition, ChronoNativeToolDefinition, NativePluginManifest, NativePluginRecord, NativePluginView } from "./types.ts";
 
 const BUILTIN_TOOLS = ["message_send", "get_time", "sandbox_exec", "sandbox_send_file", "sandbox_view_image", "sandbox_read_file", "sandbox_write_file", "sandbox_edit_file", "sandbox_browser"] as const;
 
@@ -28,7 +40,9 @@ export class ToolRegistry {
   async reload(): Promise<void> { this.snapshot = await this.discover(); }
 
   list(): NativePluginView[] {
-    return [...this.snapshot.values()].map(({ manifest: _manifest, toolDefinitions: _toolDefinitions, commandDefinitions: _commandDefinitions, ...view }) => view);
+    return [...this.snapshot.values()].map(
+      ({ manifest: _manifest, toolDefinitions: _toolDefinitions, commandDefinitions: _commandDefinitions, hookDefinitions: _hookDefinitions, ...view }) => view,
+    );
   }
 
   async reconcilePersonas(personaIds: ReadonlySet<string>): Promise<void> {
@@ -57,8 +71,96 @@ export class ToolRegistry {
     await this.reload();
     const updated = this.snapshot.get(id);
     if (!updated) throw new Error("plugin disappeared after reload");
-    const { manifest: _manifest, toolDefinitions: _toolDefinitions, commandDefinitions: _commandDefinitions, ...view } = updated;
+    const { manifest: _manifest, toolDefinitions: _toolDefinitions, commandDefinitions: _commandDefinitions, hookDefinitions: _hookDefinitions, ...view } = updated;
     return view;
+  }
+
+  private platformFacade(
+    sessionKey: string,
+    pendingCalls: Map<string, PendingCall>,
+    signal?: AbortSignal,
+    baseCallId?: string,
+  ): ChronoPlatform {
+    const pt = createMessageSendTool(sessionKey, pendingCalls, signal);
+    return {
+      send: (input, sendSignal) =>
+        pt.execute(
+          baseCallId ?? `ps_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          { text: input.text, ...(input.chatId ? { chat_id: input.chatId } : {}) },
+          sendSignal ?? signal,
+        ),
+      invoke: (toolName, args, callSignal) =>
+        invokePlatformTool(sessionKey, toolName, args, pendingCalls, callSignal ?? signal),
+    };
+  }
+
+  async runBeforePromptHooks(
+    input: ChronoHookBeforePromptInput,
+    sessionKey: string,
+    pendingCalls: Map<string, PendingCall>,
+    signal?: AbortSignal,
+  ): Promise<ChronoHookBeforePromptResult> {
+    let inboundText = input.inboundText;
+    let systemPrompt = input.systemPrompt;
+    const suppressSet = new Set<string>();
+
+    for (const record of this.snapshot.values()) {
+      if (record.status !== "ready" || !record.policy.enabled) continue;
+      for (const hook of record.hookDefinitions) {
+        if (typeof hook.beforePrompt !== "function") continue;
+        const ctx = {
+          pluginId: record.id,
+          sessionKey,
+          config: record.policy.config,
+          platform: this.platformFacade(sessionKey, pendingCalls, signal),
+          sandbox: this.sandboxFacade(sessionKey, pendingCalls, signal),
+        };
+        try {
+          const out = await hook.beforePrompt({ ...input, inboundText, systemPrompt }, ctx);
+          if (!out) continue;
+          if (typeof out.inboundText === "string") inboundText = out.inboundText;
+          if (typeof out.systemPrompt === "string") systemPrompt = out.systemPrompt;
+          if (Array.isArray(out.suppressToolNames)) {
+            for (const name of out.suppressToolNames) suppressSet.add(name);
+          }
+        } catch (err) {
+          this.warn(`plugin hook ${record.id}/${hook.name} beforePrompt failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    return {
+      inboundText,
+      systemPrompt,
+      suppressToolNames: [...suppressSet],
+    };
+  }
+
+  async runAfterResponseHooks(
+    input: ChronoHookAfterResponseInput,
+    sessionKey: string,
+    pendingCalls: Map<string, PendingCall>,
+    signal?: AbortSignal,
+  ): Promise<ChronoHookAfterResponseResult> {
+    for (const record of this.snapshot.values()) {
+      if (record.status !== "ready" || !record.policy.enabled) continue;
+      for (const hook of record.hookDefinitions) {
+        if (typeof hook.afterResponse !== "function") continue;
+        const ctx = {
+          pluginId: record.id,
+          sessionKey,
+          config: record.policy.config,
+          platform: this.platformFacade(sessionKey, pendingCalls, signal),
+          sandbox: this.sandboxFacade(sessionKey, pendingCalls, signal),
+        };
+        try {
+          const out = await hook.afterResponse(input, ctx);
+          if (out?.handled) return { handled: true };
+        } catch (err) {
+          this.warn(`plugin hook ${record.id}/${hook.name} afterResponse failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    return { handled: false };
   }
 
   private sandboxFacade(
@@ -143,10 +245,9 @@ export class ToolRegistry {
       .flatMap((r) => r.commandDefinitions.map((d) => ({ record: r, definition: d })))
       .find(({ record, definition }) => definition.name.toLowerCase() === name && record.commands.some((c) => c.name === definition.name && c.enabled));
     if (!cmd) return false;
-    const pt = createMessageSendTool(sessionKey, pendingCalls, signal);
     await cmd.definition.execute(`command_${Date.now()}`, match[2]?.trim() ?? "", {
       pluginId: cmd.record.id, sessionKey, config: cmd.record.policy.config,
-      platform: { send: (input, sendSignal) => pt.execute(`cs_${Date.now()}`, { text: input.text, ...(input.chatId ? { chat_id: input.chatId } : {}) }, sendSignal ?? signal) },
+      platform: this.platformFacade(sessionKey, pendingCalls, signal),
       sandbox: this.sandboxFacade(sessionKey, pendingCalls, signal),
     });
     return true;
@@ -161,12 +262,11 @@ export class ToolRegistry {
         const current = registry.snapshot.get(record.id);
         const ct = current?.tools.find((t) => t.name === def.name);
         if (!current || current.status === "disabled" || !ct?.enabled) throw new Error(`plugin tool ${def.name} is disabled`);
-        const pt = createMessageSendTool(sessionKey, pendingCalls, callSignal ?? signal);
         const ctx = {
           pluginId: record.id,
           sessionKey,
           config: record.policy.config,
-          platform: { send: async (input: { text: string; chatId?: string }, sendSignal?: AbortSignal) => pt.execute(toolCallId, { text: input.text, ...(input.chatId ? { chat_id: input.chatId } : {}) }, sendSignal ?? callSignal ?? signal) },
+          platform: registry.platformFacade(sessionKey, pendingCalls, callSignal ?? signal, toolCallId),
           sandbox: registry.sandboxFacade(sessionKey, pendingCalls, callSignal ?? signal),
         };
         try {
@@ -208,15 +308,17 @@ export class ToolRegistry {
       const m = c.manifest;
       const policy = await readPluginPolicy(m.rootPath);
       if (!policy.enabled) {
-        next.set(id, this.makeRecord(m, [], [], "disabled", undefined, policy));
+        next.set(id, this.makeRecord(m, [], [], [], "disabled", undefined, policy));
         continue;
       }
       const defs: ChronoNativeToolDefinition[] = [];
       const cmds: ChronoNativeCommandDefinition[] = [];
+      const hooks: ChronoNativeHookDefinition[] = [];
       let loadError: string | undefined;
       try {
         const seen = new Set<string>();
-        for (const entryPath of new Set([...m.entryTools, ...m.entryCommands])) {
+        const seenHooks = new Set<string>();
+        for (const entryPath of new Set([...m.entryTools, ...m.entryCommands, ...m.entryHooks])) {
           const url = `${new URL(`file://${entryPath}`).href}?mtime=${(await Bun.file(entryPath).stat()).mtimeMs}`;
           const mod = await import(url) as { default?: unknown };
           if (typeof mod.default !== "function") throw new Error("module default export must be a registration function");
@@ -232,44 +334,58 @@ export class ToolRegistry {
             if (seen.has(d.name)) throw new Error(`duplicate command name: ${d.name}`);
             if (typeof d.execute !== "function") throw new Error(`command ${d.name} has no execute function`);
             seen.add(d.name); cmds.push(d);
+          }, (d) => {
+            if (!d || typeof d !== "object") throw new Error("hook definition must be an object");
+            if (!TOOL_RE.test(d.name)) throw new Error(`invalid hook name: ${d.name}`);
+            if (seenHooks.has(d.name)) throw new Error(`duplicate hook name: ${d.name}`);
+            if (typeof d.beforePrompt !== "function" && typeof d.afterResponse !== "function") {
+              throw new Error(`hook ${d.name} must define beforePrompt or afterResponse`);
+            }
+            seenHooks.add(d.name); hooks.push(d);
           }));
         }
       } catch (error) { loadError = error instanceof Error ? error.message : String(error); }
       const metaToolNames = new Set(m.toolMeta.map((meta) => meta.name));
       const metaCommandNames = new Set(m.commandMeta.map((meta) => meta.name));
+      const metaHookNames = new Set(m.hookMeta.map((meta) => meta.name));
       const extraTools = defs.map((d) => d.name).filter((name) => !metaToolNames.has(name));
       const missingTools = m.toolMeta.map((meta) => meta.name).filter((name) => !defs.some((d) => d.name === name));
       const extraCommands = cmds.map((d) => d.name).filter((name) => !metaCommandNames.has(name));
       const missingCommands = m.commandMeta.map((meta) => meta.name).filter((name) => !cmds.some((d) => d.name === name));
-      if (extraTools.length > 0) { next.set(id, this.makeRecord(m, [], [], "load_error", `JS registers tools not declared in manifest: ${extraTools.join(", ")}`, policy)); continue; }
-      if (missingTools.length > 0) { next.set(id, this.makeRecord(m, [], [], "load_error", `manifest declares tools not registered by JS: ${missingTools.join(", ")}`, policy)); continue; }
-      if (extraCommands.length > 0) { next.set(id, this.makeRecord(m, [], [], "load_error", `JS registers commands not declared in manifest: ${extraCommands.join(", ")}`, policy)); continue; }
-      if (missingCommands.length > 0) { next.set(id, this.makeRecord(m, [], [], "load_error", `manifest declares commands not registered by JS: ${missingCommands.join(", ")}`, policy)); continue; }
-      if (loadError) { next.set(id, this.makeRecord(m, [], [], "load_error", loadError, policy)); continue; }
-      if (defs.length === 0 && cmds.length === 0) { next.set(id, this.makeRecord(m, [], [], "load_error", "registration function registered no tools or commands", policy)); continue; }
-      next.set(id, this.makeRecord(m, defs, cmds, "ready", undefined, policy));
+      const extraHooks = hooks.map((d) => d.name).filter((name) => !metaHookNames.has(name));
+      const missingHooks = m.hookMeta.map((meta) => meta.name).filter((name) => !hooks.some((d) => d.name === name));
+      if (extraTools.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `JS registers tools not declared in manifest: ${extraTools.join(", ")}`, policy)); continue; }
+      if (missingTools.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `manifest declares tools not registered by JS: ${missingTools.join(", ")}`, policy)); continue; }
+      if (extraCommands.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `JS registers commands not declared in manifest: ${extraCommands.join(", ")}`, policy)); continue; }
+      if (missingCommands.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `manifest declares commands not registered by JS: ${missingCommands.join(", ")}`, policy)); continue; }
+      if (extraHooks.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `JS registers hooks not declared in manifest: ${extraHooks.join(", ")}`, policy)); continue; }
+      if (missingHooks.length > 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", `manifest declares hooks not registered by JS: ${missingHooks.join(", ")}`, policy)); continue; }
+      if (loadError) { next.set(id, this.makeRecord(m, [], [], [], "load_error", loadError, policy)); continue; }
+      if (defs.length === 0 && cmds.length === 0 && hooks.length === 0) { next.set(id, this.makeRecord(m, [], [], [], "load_error", "registration function registered no tools, commands, or hooks", policy)); continue; }
+      next.set(id, this.makeRecord(m, defs, cmds, hooks, "ready", undefined, policy));
     }
     const seen = new Set<string>(BUILTIN_TOOLS);
     for (const record of next.values()) {
       for (const tool of record.tools) {
         if (seen.has(tool.name)) { record.status = "load_error"; record.error = `duplicate tool name: ${tool.name}`; record.toolDefinitions = []; record.tools = []; }
         else seen.add(tool.name);
-    }
       }
+    }
     return next;
   }
 
-  private makeRecord(m: NativePluginManifest, defs: ChronoNativeToolDefinition[], cmds: ChronoNativeCommandDefinition[], status: NativePluginRecord["status"], error?: string, policy = { enabled: true, config: {} as Record<string, string | boolean>, tools: {} as Record<string, { persona_blacklist: string[] }> }): NativePluginRecord {
+  private makeRecord(m: NativePluginManifest, defs: ChronoNativeToolDefinition[], cmds: ChronoNativeCommandDefinition[], hooks: ChronoNativeHookDefinition[], status: NativePluginRecord["status"], error?: string, policy = { enabled: true, config: {} as Record<string, string | boolean>, tools: {} as Record<string, { persona_blacklist: string[] }> }): NativePluginRecord {
     return {
       id: m.id, name: m.name, version: m.version, description: m.description,
       configSchema: m.configSchema,
       tools: m.toolMeta.map((meta) => ({ name: meta.name, label: meta.label, description: meta.description, enabled: status === "ready" && defs.some((d) => d.name === meta.name) })),
       commands: m.commandMeta.map((meta) => ({ name: meta.name, label: meta.label, description: meta.description, enabled: status === "ready" && cmds.some((d) => d.name === meta.name) })),
-      policy, status, ...(error ? { error } : {}), manifest: m, toolDefinitions: defs, commandDefinitions: cmds,
+      ...(m.hookMeta.length > 0 ? { hooks: m.hookMeta.map((meta) => ({ name: meta.name, label: meta.label, description: meta.description, enabled: status === "ready" && hooks.some((d) => d.name === meta.name) })) } : {}),
+      policy, status, ...(error ? { error } : {}), manifest: m, toolDefinitions: defs, commandDefinitions: cmds, hookDefinitions: hooks,
     };
   }
 
   private invalidRecord(id: string, status: NativePluginRecord["status"], error: string): NativePluginRecord {
-    return { id, name: id, version: "0.0.0", description: "", configSchema: [], tools: [], commands: [], policy: { enabled: false, config: {}, tools: {} }, status, error, toolDefinitions: [], commandDefinitions: [] };
+    return { id, name: id, version: "0.0.0", description: "", configSchema: [], tools: [], commands: [], policy: { enabled: false, config: {}, tools: {} }, status, error, toolDefinitions: [], commandDefinitions: [], hookDefinitions: [] };
   }
 }
